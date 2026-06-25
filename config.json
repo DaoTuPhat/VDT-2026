@@ -1,0 +1,28 @@
+{
+    "scene_04": {
+        "georeference": {
+            "lat_center": 21.0053613,
+            "lon_center": 105.5457502
+        },
+        "paths": {
+            "json_name": "scene04_info.json",
+            "raw_dir": "outputs/raw"
+        },
+        "resolution": {
+            "x": 1280,
+            "y": 1024
+        },
+        "environment": {
+            "obj_path": "data/obj/hoa lac.obj",
+            "rotate_x_deg": 90,
+            "sun_energy": 2.0
+        },
+        "camera": {
+            "focal_length": 24.0,
+            "clip_end": 1500.0
+        },
+        "mapbox": {
+            "calibration_offset": 0.7
+        }
+    }
+}
