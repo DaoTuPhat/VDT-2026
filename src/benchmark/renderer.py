@@ -1,11 +1,10 @@
-import sys
 import os
 import math
 import json
-import bpy
-import mathutils
+import random
 import numpy as np
-# from sklearn.decomposition import PCA
+from tqdm import tqdm
+import bpy
 
 
 class Configurator:
@@ -47,12 +46,7 @@ class Configurator:
 
 
 class Environment:    
-    def __init__(
-        self, 
-        obj_path,
-        rotate_x_deg=90,
-        sun_energy=2.0
-    ):
+    def __init__(self, obj_path, rotate_x_deg=90, sun_energy=2.0):
         self.obj_path = obj_path
         self.imported_meshes = []
         self.rotate_x_deg = rotate_x_deg
@@ -65,7 +59,12 @@ class Environment:
         
         print(f"Loading 3D model: {self.obj_path}")
         bpy.ops.wm.obj_import(filepath=self.obj_path)
-        self.imported_meshes = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH']
+
+        self.imported_meshes = [
+            obj 
+            for obj in bpy.context.scene.objects 
+            if obj.type == 'MESH'
+        ]
 
         self.fix_coordinate_model()
         self.setup_lighting()
@@ -90,7 +89,7 @@ class Environment:
         bpy.context.collection.objects.link(light_obj)
         
         light_obj.location = (0, 0, 0)
-        light_obj.rotation_euler = (math.radians(15), math.radians(30), math.radians(0))
+        light_obj.rotation_euler = (math.radians(180), math.radians(30), math.radians(0))
         light_data.energy = self.sun_energy
 
         bpy.context.scene.world.use_nodes = True
@@ -101,30 +100,27 @@ class Environment:
 
 
     def get_oriented_bounds(self):
-        # 1. Thu thập tất cả các đỉnh
         all_verts = []
         for obj in self.imported_meshes:
-            for v in obj.data.vertices:
-                world_v = obj.matrix_world @ v.co
-                all_verts.append([world_v.x, world_v.y])
+            mat = np.array(obj.matrix_world)
+            verts = np.array([v.co for v in obj.data.vertices])
 
-        all_verts = np.array(all_verts)
-        
-        # 2. PCA thủ công bằng SVD (Singular Value Decomposition)
-        # Trừ giá trị trung bình (centering)
+            homogenous_verts = np.c_[verts, np.ones(verts.shape[0])]
+            world_verts = (homogenous_verts @ mat.T)[:, :2]
+            all_verts.append(world_verts)
+
+        all_verts = np.concatenate(all_verts, axis=0)
         mean = np.mean(all_verts, axis=0)
         centered = all_verts - mean
         
-        # Tính ma trận hiệp phương sai và SVD
         _, _, vh = np.linalg.svd(centered, full_matrices=False)
-        components = vh  # Các vector thành phần chính
+        components = vh
         
-        # 3. Chiếu dữ liệu lên trục mới
+        padding_scale = 0.99
         verts_pca = centered @ components.T
-        min_pca = np.min(verts_pca, axis=0)
-        max_pca = np.max(verts_pca, axis=0)
+        min_pca = np.quantile(verts_pca, 1.0 - padding_scale, axis=0)
+        max_pca = np.quantile(verts_pca, padding_scale, axis=0)
 
-        # 4. Tính 4 góc trong hệ tọa độ PCA
         corners_pca = np.array([
             [min_pca[0], min_pca[1]],
             [max_pca[0], min_pca[1]],
@@ -132,11 +128,9 @@ class Environment:
             [min_pca[0], max_pca[1]]
         ])
 
-        # 5. Chuyển ngược về tọa độ thế giới: (X_pca * Vh) + Mean
         corners_world = (corners_pca @ components) + mean
         
-        # Trả về dưới dạng list (x, y, z=0)
-        return [[c[0], c[1], 0.0] for c in corners_world]
+        return corners_world.tolist()
     
 
     def visualize_bounds(self, corners):
@@ -162,22 +156,36 @@ class CameraSensor:
         self, 
         name="Camera_Sensor",
         focal_length=24.0,
-        clip_end=1500.0,
+        sensor_width=36.0,
+        clip_start=0.001,
+        clip_end=10000.0,
         res_x=1280,
         res_y=1024
     ):
         self.name = name
+
         self.focal_length = focal_length
+        self.sensor_width = sensor_width
+
+        self.clip_start = clip_start
         self.clip_end = clip_end
+
         self.res_x = res_x
         self.res_y = res_y
+
         self.cam_obj = self._create_camera_entity()
 
 
     def _create_camera_entity(self):
         cam_data = bpy.data.cameras.new(name=self.name)
+
         cam_data.lens = self.focal_length
+        cam_data.sensor_width = self.sensor_width
+        cam_data.sensor_fit = 'HORIZONTAL'
+
+        cam_data.clip_start = self.clip_start
         cam_data.clip_end = self.clip_end
+
         cam_obj = bpy.data.objects.new(name=self.name, object_data=cam_data)
         bpy.context.collection.objects.link(cam_obj)
         return cam_obj
@@ -235,12 +243,13 @@ class DataRenderer:
 
         scene.render.engine = 'CYCLES'
         scene.cycles.device = 'GPU'
-        scene.cycles.samples = 128
+        scene.cycles.samples = 16
 
         scene.render.resolution_x = self.res_x
         scene.render.resolution_y = self.res_y
+        scene.render.resolution_percentage = 100
 
-        scene.render.image_settings.file_format = 'JPEG'
+        scene.render.image_settings.file_format = 'PNG'
 
         view_layer = scene.view_layers["ViewLayer"]
         view_layer.use_pass_combined = True
@@ -352,7 +361,11 @@ class DataCollector:
                 except json.JSONDecodeError:
                     print(f"Warning: Failed to decode JSON from {self.metadata_path}")
 
-        for idx, waypoint in enumerate(waypoints):
+        for idx, waypoint in tqdm(
+            enumerate(waypoints), 
+            total=len(waypoints), 
+            desc=f"Rendering {mode}"
+        ):
             x, y, z, pitch, roll, yaw = waypoint
             lat, lon = self.meters_to_latlon(x, y)
 
@@ -451,6 +464,8 @@ def load_config(config_path):
     if "camera" in cfg:
         cam_cfg = cfg["camera"]
         focal_length = cam_cfg.get("focal_length")
+        sensor_width = cam_cfg.get("sensor_width")
+        clip_start = cam_cfg.get("clip_start")
         clip_end = cam_cfg.get("clip_end")
 
     return {
@@ -465,15 +480,89 @@ def load_config(config_path):
         "rotate_x_deg": rotate_x_deg,
         "sun_energy": sun_energy,
         "focal_length": focal_length,
+        "sensor_width": sensor_width,
+        "clip_start": clip_start,
         "clip_end": clip_end
     }
+
+
+def generate_flight_plan(
+    corners, 
+    num_points=3_000,
+    altitude_range=(-50.0, -150.0), 
+    pitch_range=(140.0, 180.0), 
+    roll_range=(-5.0, 5.0), 
+    yaw_range=(0.0, 360.0),
+):
+    corners = np.array(corners)
+    v1 = corners[1] - corners[0]
+    v2 = corners[3] - corners[0]
+    
+    # 1. Tính toán tất cả các điểm cùng lúc bằng vector (Vectorization)
+    grid_side = math.ceil(math.sqrt(num_points))
+    
+    # Tạo mảng index ngẫu nhiên cho toàn bộ grid
+    total_cells = grid_side * grid_side
+    indices = np.random.choice(total_cells, num_points, replace=False)
+    i_indices = indices // grid_side
+    j_indices = indices % grid_side
+    
+    # Tính t_i, t_j (thêm jitter ngẫu nhiên)
+    t_i = (i_indices + np.random.rand(num_points)) / grid_side
+    t_j = (j_indices + np.random.rand(num_points)) / grid_side
+    
+    # Tính tọa độ X, Y (Bilinear Interpolation dạng vector)
+    pos = corners[0] + np.outer(t_i, v1) + np.outer(t_j, v2)
+    
+    # Tính các thông số pose
+    alt = np.random.uniform(altitude_range[0], altitude_range[1], num_points)
+    pt  = np.random.uniform(pitch_range[0], pitch_range[1], num_points)
+    rl  = np.random.uniform(roll_range[0], roll_range[1], num_points)
+    yw  = np.random.uniform(yaw_range[0], yaw_range[1], num_points)
+    
+    # Kết hợp lại thành list tuple
+    waypoints = [
+        (float(pos[k,0]), float(pos[k,1]), float(alt[k]), float(pt[k]), float(rl[k]), float(yw[k]))
+        for k in tqdm(range(num_points), desc="Generating Waypoints")
+    ]
+    
+    return waypoints
+
+
+def save_waypoints(waypoints, filepath):
+    data = {
+        "total": len(waypoints),
+        "waypoints": [
+            {"x": w[0], "y": w[1], "z": w[2], "pitch": w[3], "roll": w[4], "yaw": w[5]}
+            for w in waypoints
+        ]
+    }
+    with open(filepath, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=4)
+    print(f"Waypoints saved to {filepath}")
+
+
+def load_waypoints(filepath):
+    with open(filepath, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    
+    waypoints = [
+        (
+            wp["x"], wp["y"], wp["z"], 
+            wp["pitch"], wp["roll"], wp["yaw"]
+        ) 
+        for wp in data["waypoints"]
+    ]
+    
+    print(f"Loaded {len(waypoints)} waypoints from {filepath}")
+    return waypoints
 
 
 if __name__ == "__main__":
     Configurator.clear_scene()
     Configurator.setup_acceleration()
 
-    config_path = "config.json"
+    config_path = "config/config.json"
     config = load_config(config_path)
 
     env = Environment(
@@ -487,6 +576,8 @@ if __name__ == "__main__":
         res_x=config["res_x"],
         res_y=config["res_y"],
         focal_length=config["focal_length"],
+        sensor_width=config["sensor_width"],
+        clip_start=config["clip_start"],
         clip_end=config["clip_end"]
     )
 
@@ -506,122 +597,29 @@ if __name__ == "__main__":
         renderer=renderer
     )
 
-    # # # (x, y, z, pitch, roll, yaw)
-    # drone_waypoints = [
-    #     (0.0, 0.0, 100.0, 25.0, 0.0, 0.0),       # KB1: Tâm khu vực, nhìn hướng Bắc
-    #     (0.0, -150.0, 100.0, 25.0, 0.0, 0.0),    # KB2: Rìa Nam, nhìn hướng Bắc
-    #     (0.0, 150.0, 100.0, 25.0, 0.0, 180.0),   # KB3: Rìa Bắc, nhìn hướng Nam
-    #     (150.0, 0.0, 100.0, 25.0, 0.0, 90.0),    # KB4: Rìa Đông, nhìn hướng Tây
-    #     (-150.0, 0.0, 100.0, 25.0, 0.0, -90.0)   # KB5: Rìa Tây, nhìn hướng Đông
-    # ]
+    # corners = env.get_oriented_bounds()
+    # waypoints = generate_flight_plan(corners, num_points=3_000)
+    # save_waypoints(waypoints, "config/drone_plan.json")
 
-    # anchor_waypoints = [
-    #     (0.0, 0.0, 300.0, 0.0, 0.0, 0.0),        # Cặp với KB1
-    #     (0.0, -150.0, 300.0, 0.0, 0.0, 0.0),     # Cặp với KB2
-    #     (0.0, 150.0, 300.0, 0.0, 0.0, 0.0),      # Cặp với KB3
-    #     (150.0, 0.0, 300.0, 0.0, 0.0, 0.0),      # Cặp với KB4
-    #     (-150.0, 0.0, 300.0, 0.0, 0.0, 0.0)      # Cặp với KB5
-    # ]
-
+    # drone_waypoints = load_waypoints("config/drone_plan.json")
     # collector.collect_dataset(drone_waypoints, mode="drone")
-    # collector.collect_dataset(anchor_waypoints, mode="anchor")
 
-    def calculate_coverage(camera_obj, altitude=400.0):
-        cam = camera_obj.data
-        # Lấy thông số cảm biến và tiêu cự từ Blender
-        sensor_width = cam.sensor_width  # mm
-        focal_length = cam.lens          # mm
-        
-        # Tính tỷ lệ khung hình (Aspect Ratio)
-        scene = bpy.context.scene
-        res_x = scene.render.resolution_x
-        res_y = scene.render.resolution_y
-        aspect_ratio = res_y / res_x
-        
-        # Tính kích thước phủ sóng (mét)
-        width_coverage = (sensor_width * altitude) / focal_length
-        height_coverage = width_coverage * aspect_ratio
-        
-        print(f"--- THÔNG SỐ VÙNG PHỦ SÓNG (Độ cao {altitude}m) ---")
-        print(f"Chiều rộng vùng phủ: {width_coverage:.2f} m")
-        print(f"Chiều cao vùng phủ: {height_coverage:.2f} m")
-        print(f"Diện tích 1 ảnh: {width_coverage * height_coverage:.2f} m^2")
-        
-        return width_coverage, height_coverage
-    
-    
-    def visualize_anchor_grid(corners, width_coverage, height_coverage):
-        """
-        corners: 4 góc bản đồ (từ PCA)
-        width_coverage, height_coverage: Kích thước vùng phủ của 1 ảnh (tính từ hàm trước)
-        """
-        # Tính hướng của bản đồ từ 2 cạnh đầu tiên
-        v1 = np.array(corners[1]) - np.array(corners[0])
-        v2 = np.array(corners[3]) - np.array(corners[0])
-        
-        # Tính số lượng ảnh cần theo 2 chiều
-        len1 = np.linalg.norm(v1)
-        len2 = np.linalg.norm(v2)
-        
-        num_x = math.ceil(len1 / (width_coverage * 0.8)) # 0.8 là trừ 20% overlap
-        num_y = math.ceil(len2 / (height_coverage * 0.8))
-        
-        # Vẽ các ô phủ sóng
-        for i in range(num_x):
-            for j in range(num_y):
-                # Tọa độ tâm mỗi ô trong hệ tọa độ PCA
-                center = corners[0] + (i + 0.5) * (v1 / num_x) + (j + 0.5) * (v2 / num_y)
-                
-                # Tạo mesh plane đại diện cho vùng phủ sóng
-                bpy.ops.mesh.primitive_plane_add(size=1, location=(center[0], center[1], 10))
-                plane = bpy.context.object
-                plane.scale = (width_coverage, height_coverage, 1)
-                
-                # Xoay plane theo hướng bản đồ
-                angle = math.atan2(v1[1], v1[0])
-                plane.rotation_euler[2] = angle
-                
-                # Để dạng wireframe để nhìn xuyên thấu
-                plane.display_type = 'SOLID'
-                mat = bpy.data.materials.new(name="Coverage_Mat")
-                mat.use_nodes = True
-                nodes = mat.node_tree.nodes
-                nodes["Principled BSDF"].inputs['Base Color'].default_value = (0, 1, 0, 0.3) # Màu xanh, độ trong suốt 0.3
-                plane.data.materials.append(mat)
+    # # (x, y, z, pitch, roll, yaw)
+    drone_waypoints = [
+        (0.0, 0.0, -150.0, 205.0, 0.0, 0.0),       # KB1: Tâm khu vực, nhìn hướng Bắc
+        (0.0, -150.0, -150.0, 205.0, 0.0, 0.0),    # KB2: Rìa Nam, nhìn hướng Bắc
+        (0.0, 150.0, -150.0, 205.0, 0.0, 180.0),   # KB3: Rìa Bắc, nhìn hướng Nam
+        (150.0, 0.0, -150.0, 205.0, 0.0, 90.0),    # KB4: Rìa Đông, nhìn hướng Tây
+        (-150.0, 0.0, -150.0, 205.0, 0.0, -90.0)   # KB5: Rìa Tây, nhìn hướng Đông
+    ]
 
+    anchor_waypoints = [
+        (0.0, 0.0, -400.0, 180.0, 0.0, 0.0),        # Cặp với KB1
+        (0.0, -150.0, -400.0, 180.0, 0.0, 0.0),     # Cặp với KB2
+        (0.0, 150.0, -400.0, 180.0, 0.0, 0.0),      # Cặp với KB3
+        (150.0, 0.0, -400.0, 180.0, 0.0, 0.0),      # Cặp với KB4
+        (-150.0, 0.0, -400.0, 180.0, 0.0, 0.0)      # Cặp với KB5
+    ]
 
-    def generate_safe_anchor_grid(corners, width_coverage, height_coverage, overlap=0.8):
-        # 1. Lấy vector cạnh bản đồ từ PCA
-        v1 = np.array(corners[1]) - np.array(corners[0]) # Cạnh dài
-        v2 = np.array(corners[3]) - np.array(corners[0]) # Cạnh rộng
-        
-        # 2. Tính số lượng ảnh để phủ kín bản đồ với độ chồng lấn (overlap=0.4 tức 40%)
-        # Công thức: Diện tích hiệu dụng = Kích thước * (1 - overlap)
-        step_x = width_coverage * (1 - overlap)
-        step_y = height_coverage * (1 - overlap)
-        
-        num_x = math.ceil(np.linalg.norm(v1) / step_x)
-        num_y = math.ceil(np.linalg.norm(v2) / step_y)
-        
-        anchor_waypoints = []
-        
-        margin = 0.2
-        for i in range(num_x + 1):
-            for j in range(num_y + 1):
-                t_i = margin + (i / num_x) * (1 - 2 * margin)
-                t_j = margin + (j / num_y) * (1 - 2 * margin)
-                
-                center = corners[0] + t_i * v1 + t_j * v2
-                anchor_waypoints.append((center[0], center[1], 400.0, 0.0, 0.0, 0.0))
-                
-        return anchor_waypoints
-    
-
-    corners = env.get_oriented_bounds()
-    width_coverage, height_coverage = calculate_coverage(sensor.cam_obj, altitude=400.0)
-    anchor_waypoints = generate_safe_anchor_grid(corners, width_coverage, height_coverage, overlap=0.4)
-
-    # drone_waypoints = [
-    #     (0.0, 0.0, 400.0, 0.0, 0.0, 0.0),       # KB1: Tâm khu vực, nhìn hướng Bắc
-    # ]
-    collector.collect_dataset(anchor_waypoints, mode="drone")
+    collector.collect_dataset(drone_waypoints, mode="drone")
+    collector.collect_dataset(anchor_waypoints, mode="anchor")

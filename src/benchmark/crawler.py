@@ -28,9 +28,7 @@ class MapboxCrawler:
 
 
     def height_to_mapbox_zoom(self, height_meters):
-        if height_meters <= 0:
-            return 19.0
-        
+        height_meters = abs(height_meters)   
         zoom = 18 - math.log2(height_meters / 150.0) + self.calibration_offset
         return max(0.0, min(22.0, round(zoom, 2)))
 
@@ -76,7 +74,8 @@ class MapboxCrawler:
 
         success_count = 0
 
-        for idx, (anchor_id, anchor_data) in enumerate(anchors.items()):
+        for idx, anchor_id in enumerate(anchors.keys()):
+            anchor_data = anchors[anchor_id]
             gps = anchor_data.get("gps", {})
             lat = gps.get("lat")
             lon = gps.get("lon")
@@ -93,6 +92,9 @@ class MapboxCrawler:
             item_id = f"satellite_{id}"
             rgb_name = f"{item_id}.jpg"
             rgb_path = os.path.join(self.satellite_images_dir, rgb_name)
+
+            if item_id in metadata_json["satellite"]:
+                continue
 
             is_success = self.download_static_image(
                 lat=lat, 
@@ -159,7 +161,7 @@ def load_config(config_path):
 
 
 if __name__ == "__main__":
-    config_path = "config.json"
+    config_path = "config/config.json"
     config = load_config(config_path)
 
     crawler = MapboxCrawler(
