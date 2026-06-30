@@ -1,28 +1,37 @@
 {
-    "scene_04": {
-        "georeference": {
-            "lat_center": 21.0053613,
-            "lon_center": 105.5457502
-        },
-        "paths": {
-            "json_name": "scene04_info.json",
-            "raw_dir": "outputs/raw"
-        },
-        "resolution": {
-            "x": 1280,
-            "y": 1024
-        },
-        "environment": {
-            "obj_path": "data/obj/hoa lac.obj",
-            "rotate_x_deg": 90,
-            "sun_energy": 2.0
-        },
-        "camera": {
-            "focal_length": 24.0,
-            "clip_end": 1500.0
-        },
-        "mapbox": {
-            "calibration_offset": 0.7
-        }
+    "georeference": {
+        "lat_center": 21.0053613,
+        "lon_center": 105.5457502
+    },
+    "paths": {
+        "benchmark_dir": "benchmark",
+        "images_dir": "benchmark/images",
+        "depth_dir": "benchmark/depth",
+        "match_dir": "benchmark/match",
+        "class_dir": "benchmark/class",
+        "metadata_path": "benchmark/metadata.json",
+        "pairs_info_path": "benchmark/pairs_info.json"
+    },
+    "resolution": {
+        "x": 1280,
+        "y": 1024
+    },
+    "environment": {
+        "obj_path": "data/obj/hoa lac.obj",
+        "rotate_x_deg": 90,
+        "sun_energy": 2.0
+    },
+    "camera": {
+        "focal_length": 24.0,
+        "clip_end": 1500.0
+    },
+    "satellite": {
+        "calibration_offset": 0.7
+    },
+    "class_splitting": {
+        "overlap_thresholds": [[0, 50], [50, 100]],
+        "pitch_thresholds": [[0, 25], [25, 45]],
+        "scale_thresholds": [[0.0, 3], [3.0, 4.5]],
+        "num_pair_per_class": 100
     }
 }
