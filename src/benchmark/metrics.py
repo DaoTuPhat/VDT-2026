@@ -3,6 +3,8 @@ import cv2
 import h5py
 import json
 import numpy as np
+from tqdm import tqdm
+import torch
 import OpenEXR
 import Imath
 
@@ -13,15 +15,18 @@ class MetricEvaluator:
         self.pairs_info_path = pairs_info_path
 
         self.match_dir = match_dir
-        self.match_path = os.path.join(match_dir, "drone_satellite.h5")
+        self.da_match_path = os.path.join(match_dir, "drone_anchor.h5")
+        self.as_match_path = os.path.join(match_dir, "anchor_satellite.h5")
+        self.ds_match_path = os.path.join(match_dir, "drone_satellite.h5")
 
 
     def parse_pair_key(self, pair_key):
         parts = pair_key.split("_")
         drone_id = f"{parts[0]}_{parts[1]}"
+        anchor_id = f"anchor_{parts[3]}"
         sat_id = f"{parts[2]}_{parts[3]}"
-        return drone_id, sat_id
-    
+        return drone_id, anchor_id, sat_id
+
 
     def get_data(self, item_id):
         with open(self.metadata_path, "r") as f:
@@ -52,175 +57,161 @@ class MetricEvaluator:
         return depth
 
 
-    def compute_metrics(self, matches, drone_data, sat_data):
-        K_drone = np.array(drone_data.get("intrinsics"))
-        K_sat = np.array(sat_data.get("intrinsics"))
-        depth_drone = self.load_depth(drone_data.get("depth_path"))
+    def compute_relative_pose(self, matches, depth_drone, poses_drone, K_drone, K_sat):
+        if matches.shape[0] < 4:
+            return np.eye(3), np.zeros(3)
+
+        drone_pts = matches[:, :2]  # N x 2
+        sat_pts = matches[:, 2:]    # N x 2
+
+        # 3D points
+        h_depth, w_depth = depth_drone.shape
+        u_d = drone_pts[:, 0]
+        v_d = drone_pts[:, 1]
         
-        h_d, w_d = 1024, 1280
-        h_s, w_s = 1024, 1280
+        cols = np.clip(np.round(u_d).astype(int), 0, w_depth - 1)
+        rows = np.clip(np.round(v_d).astype(int), 0, h_depth - 1)
+        
+        z_d = depth_drone[rows, cols]
+        valid_mask = (z_d > 0) & np.isfinite(z_d)
+        
+        u_d = u_d[valid_mask]
+        v_d = v_d[valid_mask]
+        z_d = z_d[valid_mask]
 
-        drone_pts = matches[:, 0:2]
-        sat_pts = matches[:, 2:4]
+        fx_d, fy_d = K_drone[0, 0], K_drone[1, 1]
+        cx_d, cy_d = K_drone[0, 2], K_drone[1, 2]
+        x_d = (u_d - cx_d) * z_d / fx_d
+        y_d = (v_d - cy_d) * z_d / fy_d
+        
+        R_drone = poses_drone[:3, :3]
+        t_drone = poses_drone[:3, 3]
+        P_camera = np.stack([x_d, y_d, z_d], axis=1)
+        P_world = (R_drone @ P_camera.T).T + t_drone.reshape(1, 3)
 
-        pts_3d_drone = []
-        valid_sat_pts = []
+        object_points = P_world.astype(np.float32)
+        image_points = sat_pts[valid_mask].astype(np.float32)
 
-        for (u, v), (su, sv) in zip(drone_pts, sat_pts):
-            u_int, v_int = int(u), int(v)
-            if 0 <= v_int < h_d and 0 <= u_int < w_d:
-                z = depth_drone[v_int, u_int]
-                if z > 0:
-                    x_b = (u - K_drone[0, 2]) * z / K_drone[0, 0]
-                    y_b = (v - K_drone[1, 2]) * z / K_drone[1, 1]
-                    z_b = z
+        if object_points.shape[0] < 4:
+            return np.eye(3), np.zeros(3)
 
-                    x_cv = x_b
-                    y_cv = -z_b 
-                    z_cv = y_b
-                    pts_3d_drone.append([x_cv, y_cv, z_cv])
-                    valid_sat_pts.append([su, sv])
-
-        pts_3d_drone = np.array(pts_3d_drone, dtype=np.float32)
-        valid_sat_pts = np.array(valid_sat_pts, dtype=np.float32)
-
-        if len(pts_3d_drone) < 4:
-            R_relative_gt = np.eye(3).tolist()
-            t_relative_gt = np.zeros((3, 1)).tolist()
-            return {
-                "R_relative_gt": R_relative_gt,
-                "t_relative_gt": t_relative_gt,
-                "overlap_ratio": 0.0,
-                "pitch_difference": 0.0,
-                "scale_variation": 1.0
-            }
-
-        success, rvec, tvec, inliers = cv2.solvePnPRansac(
-            objectPoints=pts_3d_drone, 
-            imagePoints=valid_sat_pts, 
-            cameraMatrix=K_sat, 
-            distCoeffs=None,
-            flags=cv2.SOLVEPNP_EPNP, 
-            reprojectionError=3.0
+        # PnP
+        success, rvec, tvec, _ = cv2.solvePnPRansac(
+            object_points, 
+            image_points, 
+            K_sat, 
+            distCoeffs=None, 
+            iterationsCount=100,
+            reprojectionError=1.0,
+            confidence=0.99,
+            flags=cv2.SOLVEPNP_ITERATIVE
         )
 
-        if not success:
-            return {
-                "R_relative_gt": np.eye(3).tolist(),
-                "t_relative_gt": np.zeros((3, 1)).tolist(),
-                "overlap_ratio": 0.0,
-                "pitch_difference": 0.0,
-                "scale_variation": 1.0
-            }
-
-        # 1. Rodrigues lấy R từ Drone đến Anchor (trong hệ OpenCV)
-        R_cv, _ = cv2.Rodrigues(rvec)
-        t_cv = tvec.flatten()
+        if success:
+            # World -> Satellite Camera
+            R_w2c, _ = cv2.Rodrigues(rvec)
+            t_w2c = tvec.flatten()               
+            
+            # Satellite Camera -> World
+            R_sat_world = R_w2c.T
+            t_sat_world = -R_sat_world @ t_w2c
         
-        # 2. Tạo ma trận T_cv [R_cv | t_cv]
-        T_cv = np.eye(4)
-        T_cv[:3, :3] = R_cv
-        T_cv[:3, 3] = t_cv
+            return R_sat_world, t_sat_world
+        else:
+            return np.eye(3), np.zeros(3)
         
-        # 3. Định nghĩa ma trận đổi trục (từ CV sang Blender)
-        # CV: (X, Y, Z) -> Blender: (X, -Y, -Z)
-        M = np.array([[1, 0, 0, 0],
-                      [0, -1, 0, 0],
-                      [0, 0, -1, 0],
-                      [0, 0, 0, 1]], dtype=np.float32)
+
+    def compute_pitch_difference(self, drone_data):
+        pitch_drone = drone_data["pose_6dof"]["pitch"]
+        pitch_difference = np.abs(pitch_drone)
+        return pitch_difference
+
+
+    def compute_overlap_ratio(self, da_matches):
+        inliers_drone = da_matches[:, :2].astype(np.float32)
+        inliers_anchor = da_matches[:, 2:].astype(np.float32)
+        inliers_drone = inliers_drone.reshape(-1, 1, 2)
+        inliers_anchor = inliers_anchor.reshape(-1, 1, 2)
+
+        if len(inliers_drone) == 0 or len(inliers_anchor) == 0:
+            return 0.0, 0.0
         
-        # 4. Chuyển ma trận T sang hệ Blender: T_blender = M * T_cv * M^-1
-        # Lưu ý: M = M^-1 với ma trận đổi trục này
-        T_blender = M @ T_cv @ M
+        drone_hull = cv2.convexHull(inliers_drone)
+        drone_area = cv2.contourArea(drone_hull)
+
+        anchor_hull = cv2.convexHull(inliers_anchor)
+        anchor_area = cv2.contourArea(anchor_hull)
+
+        overlap = (drone_area + anchor_area) / (2.0 * 1024 * 1280) * 100.0
+        return overlap
         
-        # 5. T_blender hiện tại là T_object_to_camera_blender.
-        # Để lấy T_drone_to_anchor (T_rel_est), ta nghịch đảo nó:
-        T_rel_est = np.linalg.inv(T_blender)
+
+    def compute_scale_variation(self, K_drone, depth_drone, lat, zoom):
+        # Drone
+        valid_depths = depth_drone[depth_drone > 0]
+        if len(valid_depths) == 0:
+            return float('inf')
+        z_avg = np.median(valid_depths)
+        gsd_drone = z_avg / K_drone[0, 0]
         
-        R_relative_gt = T_rel_est[:3, :3].tolist()
-        t_relative_gt = T_rel_est[:3, 3].tolist()
-
-        step = 4
-        u_grid, v_grid = np.meshgrid(np.arange(0, w_d, step), np.arange(0, h_d, step))
-        u_flat, v_flat = u_grid.flatten(), v_grid.flatten()
-        z_flat = depth_drone[v_flat, u_flat]
-
-        valid_mask = z_flat > 0
-        u_v, v_v, z_v = u_flat[valid_mask], v_flat[valid_mask], z_flat[valid_mask]
-
-        x_3d = (u_v - K_drone[0, 2]) * z_v / K_drone[0, 0]
-        y_3d = (v_v - K_drone[1, 2]) * z_v / K_drone[1, 1]
-        dense_3d_cloud = np.vstack((x_3d, y_3d, z_v)).T
-
-        proj_pts_sat, _ = cv2.projectPoints(
-            objectPoints=dense_3d_cloud, 
-            rvec=rvec, 
-            tvec=tvec, 
-            cameraMatrix=K_sat, 
-            distCoeffs=None
-        )
-        proj_pts_sat = proj_pts_sat.reshape(-1, 2)
-
-        valid_x = (proj_pts_sat[:, 0] >= 0) & (proj_pts_sat[:, 0] < w_s)
-        valid_y = (proj_pts_sat[:, 1] >= 0) & (proj_pts_sat[:, 1] < h_s)
-        in_bounds_pts = proj_pts_sat[valid_x & valid_y].astype(np.int32)
-
-        if len(in_bounds_pts) < 3:
-            return {
-                "R_relative_gt": R_relative_gt,
-                "t_relative_gt": t_relative_gt,
-                "overlap_ratio": 0.0,
-                "pitch_difference": 0.0,
-                "scale_variation": 1.0
-            }
-
-        mask_sat = np.zeros((h_s, w_s), dtype=np.uint8)
-        hull = cv2.convexHull(in_bounds_pts)
-        cv2.fillConvexPoly(mask_sat, hull, 1)
-
-        intersection_area = np.sum(mask_sat)
-        area_drone = w_d * h_d
-        area_sat = w_s * h_s
-        overlap_ratio = (2.0 * intersection_area) / (area_drone + area_sat) * 100.0
-
-        pitch_difference = np.abs(drone_data["pose_6dof"]["pitch"])
-
-        x, y, w_box, h_box = cv2.boundingRect(hull)
-        area_bbox_drone_in_sat = max(w_box * h_box, 1)
-        scale_variation = max(area_bbox_drone_in_sat / area_sat, area_sat / area_bbox_drone_in_sat)
-
-        return {
-            "R_relative_gt": R_relative_gt,
-            "t_relative_gt": t_relative_gt,
-            "overlap_ratio": np.round(overlap_ratio, 2),
-            "pitch_difference": np.round(pitch_difference, 2),
-            "scale_variation": np.round(scale_variation, 2)
-        }
+        # Satellite
+        gsd_sat = 156543.03 * np.cos(np.deg2rad(lat)) / (2 ** (zoom + 0.7))
+        
+        scale_variation = max(gsd_drone / gsd_sat, gsd_sat / gsd_drone)
+        return scale_variation
 
 
     def generate(self):
         output_data = {}
 
-        with h5py.File(self.match_path, "r") as f:
-            for pair_key in f.keys():
-                drone_id, sat_id = self.parse_pair_key(pair_key)
+        with h5py.File(self.ds_match_path, "r") as f:
+            for pair_key in tqdm(
+                f.keys(),
+                total=len(f.keys()),
+                desc="Metrics"
+            ):
+                drone_id, anchor_id, sat_id = self.parse_pair_key(pair_key)
                 drone_data = self.get_data(drone_id)
                 sat_data = self.get_data(sat_id)
-                matches = np.array(f[pair_key])
 
-                metrics = self.compute_metrics(matches, drone_data, sat_data)
+                # Matches
+                ds_matches = np.array(f[pair_key])
+                da_matches_id = f"{drone_id}_{anchor_id}"
+                with h5py.File(self.da_match_path, 'r') as h5f:
+                    da_matches = h5f[da_matches_id][:]
+
+                # Drone
+                pitch_drone = drone_data["pose_6dof"]["pitch"]
+                depth_drone = self.load_depth(drone_data["depth_path"])
+                poses_drone = np.array(drone_data["poses"], dtype=np.float32)
+                K_drone = np.array(drone_data["intrinsics"], dtype=np.float32)
+
+                # Satellite
+                K_sat = np.array(sat_data["intrinsics"], dtype=np.float32)
+                lat = sat_data["gps"]["lat"]
+                zoom = sat_data["gps"]["zoom_level"]
+
+                # R_rel, t_rel
+                R_relative, t_relative = self.compute_relative_pose(
+                    ds_matches, depth_drone, poses_drone, K_drone, K_sat
+                )
+
+                # Metrics
+                pitch_difference = np.abs(pitch_drone)
+                overlap_ratio = self.compute_overlap_ratio(da_matches)
+                scale_variation = self.compute_scale_variation(
+                    K_drone, depth_drone, lat, zoom
+                )
 
                 output_data[pair_key] = {
-                    "drone_path": drone_data.get("rgb_path"),
-                    "satellite_path": sat_data.get("rgb_path"),
-                    "K_drone": drone_data.get("intrinsics"),
-                    "K_satellite": sat_data.get("intrinsics"),
-                    "R_relative_gt": metrics["R_relative_gt"],
-                    "t_relative_gt": metrics["t_relative_gt"],
+                    "drone_id": str(drone_id),
+                    "satellite_id": str(sat_id),
+                    "R_relative": R_relative.tolist(),
+                    "t_relative": t_relative.tolist(),
                     "metrics": {
-                        "overlap_ratio": metrics["overlap_ratio"],
-                        "pitch_diff": metrics["pitch_difference"],
-                        "scale_variation": metrics["scale_variation"],
+                        "overlap_ratio": float(overlap_ratio),
+                        "pitch_diff": float(pitch_difference),
+                        "scale_variation": float(scale_variation),
                     }
                 }
 
@@ -247,24 +238,10 @@ def load_config(config_path):
         "metadata_path": metadata_path,
         "pairs_info_path": pairs_info_path
     }
-
-
-def compute_relative_pose(drone_data, anchor_data):
-    # Blender matrix_world là Cam_to_World
-    T_drone = np.array(drone_data["poses"]) 
-    T_anchor = np.array(anchor_data["poses"])
     
-    # Ma trận chuyển từ Cam_Drone sang Cam_Anchor:
-    # T_drone_to_anchor = T_anchor_inv @ T_drone
-    T_rel = np.linalg.inv(T_anchor) @ T_drone
-    
-    R_rel = T_rel[:3, :3]
-    t_rel = T_rel[:3, 3] # Đây là nhãn GT chính xác nhất
-    
-    return R_rel, t_rel
     
 if __name__ == "__main__":
-    config_path = "config.json"
+    config_path = "config/config.json"
     config = load_config(config_path)
 
     evaluator = MetricEvaluator(
@@ -272,174 +249,4 @@ if __name__ == "__main__":
         config["pairs_info_path"], 
         config["match_dir"]
     )
-    # evaluator.generate()
-
-    drone_data = {
-        "rgb_path": "benchmark/images/drone/drone_0000.jpg",
-        "depth_path": "benchmark/depth/drone/drone_0000.exr",
-        "gps": {
-            "lat": 21.0053613,
-            "lon": 105.5457502,
-            "alt_meters": 100.0
-        },
-        "pose_6dof": {
-            "x": 0.0,
-            "y": 0.0,
-            "z": 100.0,
-            "pitch": 25.0,
-            "roll": 0.0,
-            "yaw": 0.0
-        },
-        "intrinsics": [
-            [
-                853.3333333333333,
-                0.0,
-                640.0
-            ],
-            [
-                0.0,
-                853.3333333333333,
-                512.0
-            ],
-            [
-                0.0,
-                0.0,
-                1.0
-            ]
-        ],
-        "poses": [
-            [
-                1.0,
-                0.0,
-                0.0,
-                0.0
-            ],
-            [
-                0.0,
-                0.9063077569007874,
-                -0.4226182699203491,
-                0.0
-            ],
-            [
-                0.0,
-                0.4226182699203491,
-                0.9063077569007874,
-                100.0
-            ],
-            [
-                0.0,
-                0.0,
-                0.0,
-                1.0
-            ]
-        ]
-    }
-
-    anchor_data = {
-        "rgb_path": "benchmark/images/anchor/anchor_0001.jpg",
-        "depth_path": "benchmark/depth/anchor/anchor_0001.exr",
-        "gps": {
-            "lat": 21.00401129865,
-            "lon": 105.5457502,
-            "alt_meters": 300.0
-        },
-        "pose_6dof": {
-            "x": 0.0,
-            "y": -150.0,
-            "z": 300.0,
-            "pitch": 0.0,
-            "roll": 0.0,
-            "yaw": 0.0
-        },
-        "intrinsics": [
-            [
-                853.3333333333333,
-                0.0,
-                640.0
-            ],
-            [
-                0.0,
-                853.3333333333333,
-                512.0
-            ],
-            [
-                0.0,
-                0.0,
-                1.0
-            ]
-        ],
-        "poses": [
-            [
-                1.0,
-                0.0,
-                0.0,
-                0.0
-            ],
-            [
-                0.0,
-                1.0,
-                0.0,
-                -150.0
-            ],
-            [
-                0.0,
-                0.0,
-                1.0,
-                300.0
-            ],
-            [
-                0.0,
-                0.0,
-                0.0,
-                1.0
-            ]
-        ]
-    }
-    
-    satellite_data = {
-        "rgb_path": "benchmark/images/satellite/satellite_0000.jpg",
-        "gps": {
-            "lat": 21.0053613,
-            "lon": 105.5457502,
-            "alt_meters": 300.0,
-            "zoom_level": 17.7
-        },
-        "intrinsics": [
-            [
-                853.3333333333333,
-                0.0,
-                640.0
-            ],
-            [
-                0.0,
-                853.3333333333333,
-                512.0
-            ],
-            [
-                0.0,
-                0.0,
-                1.0
-            ]
-        ]
-    }
-
-
-    da_matches_path = "benchmark/match/drone_anchor.h5"
-    with h5py.File(da_matches_path, 'r') as h5f:
-        da_matches = h5f['drone_0001_anchor_0001'][:]
-        print(f"Loaded matches shape: {da_matches.shape}")
-
-    # ds_matches_path = "benchmark/match/drone_satellite.h5"
-    # with h5py.File(ds_matches_path, 'r') as h5f:
-    #     ds_matches = h5f['drone_0001_satellite_0001'][:]
-    #     print(f"Loaded matches shape: {ds_matches.shape}")
-
-    metric_1 = evaluator.compute_metrics(da_matches, drone_data, anchor_data)
-    print("Computed Metrics for Drone-Anchor:")
-    for key, value in metric_1.items():
-        print(f"{key}: {value}")
-
-    R_rel, t_rel = compute_relative_pose(drone_data, anchor_data)
-    print("\nComputed Relative Pose (Drone to Anchor):")
-    print(f"R_relative: {R_rel}")
-    print(f"t_relative: {t_rel}")
+    evaluator.generate()

@@ -1,11 +1,9 @@
 #Data
-data/
-# benchmark/
-# benchmark_new/
-# benchmark_old/
-src/model/
-Localization/
-scripts/
+/data/
+/benchmark/
+/benchmark_test/
+/src/template/
+/visualize/
 outputs/
 .vscode/
 .env

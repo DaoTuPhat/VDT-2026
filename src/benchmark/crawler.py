@@ -28,7 +28,9 @@ class MapboxCrawler:
 
 
     def height_to_mapbox_zoom(self, height_meters):
-        height_meters = abs(height_meters)   
+        if height_meters <= 0:
+            return 19.0
+        
         zoom = 18 - math.log2(height_meters / 150.0) + self.calibration_offset
         return max(0.0, min(22.0, round(zoom, 2)))
 
@@ -74,8 +76,7 @@ class MapboxCrawler:
 
         success_count = 0
 
-        for idx, anchor_id in enumerate(anchors.keys()):
-            anchor_data = anchors[anchor_id]
+        for idx, (anchor_id, anchor_data) in enumerate(anchors.items()):
             gps = anchor_data.get("gps", {})
             lat = gps.get("lat")
             lon = gps.get("lon")
@@ -84,6 +85,7 @@ class MapboxCrawler:
 
             if lat is None or lon is None or alt_meters is None:
                 print(f"Skipping {anchor_id} due to missing GPS data.")
+                success_count += 1
                 continue
             
             print(f"[{idx+1}/{total_images}] Downloading image for position (Lat: {lat:.6f}, Lon: {lon:.6f}, Alt: {alt_meters:.2f}m) with zoom level {zoom_level:.2f}.")
@@ -94,6 +96,8 @@ class MapboxCrawler:
             rgb_path = os.path.join(self.satellite_images_dir, rgb_name)
 
             if item_id in metadata_json["satellite"]:
+                print(f"Image already exists for {item_id}, skipping download.")
+                success_count += 1
                 continue
 
             is_success = self.download_static_image(
@@ -111,6 +115,10 @@ class MapboxCrawler:
                 
                 metadata_json["satellite"][item_id] = {
                     "rgb_path": rgb_path,
+                    "resolution": {
+                        "width": self.res_x,
+                        "height": self.res_y
+                    },
                     "gps": {
                         "lat": lat,
                         "lon": lon,
@@ -172,5 +180,4 @@ if __name__ == "__main__":
         res_y=config["res_y"],
         calibration_offset=config["calibration_offset"]
     )
-
-    crawler.run_crawler()
+    # crawler.run_crawler()

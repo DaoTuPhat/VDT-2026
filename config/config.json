@@ -17,8 +17,8 @@
         "y": 1024
     },
     "environment": {
-        "obj_path": "data/obj/hoa lac.obj",
-        "rotate_x_deg": -90,
+        "obj_path": "/home/tts26/phatdt/Dataset-Image-Matching/data/obj/hoa lac.obj",
+        "rotate_x_deg": 90,
         "sun_energy": 2.0
     },
     "camera": {
@@ -28,12 +28,12 @@
         "clip_end": 10000.0
     },
     "satellite": {
-        "calibration_offset": 0.7
+        "calibration_offset": 0.6
     },
     "class_splitting": {
-        "overlap_thresholds": [[0, 50], [50, 100]],
-        "pitch_thresholds": [[0, 25], [25, 45]],
-        "scale_thresholds": [[0.0, 3], [3.0, 4.5]],
-        "num_pair_per_class": 100
+        "overlap_thresholds": [[50, 60], [30, 50]],
+        "pitch_thresholds": [[0, 20], [20, 40]],
+        "scale_thresholds": [[2.5, 4.0], [4.0, 8.0]],
+        "num_pair_per_class": 500
     }
 }

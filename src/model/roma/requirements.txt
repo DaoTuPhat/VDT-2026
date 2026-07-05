@@ -1,0 +1,14 @@
+torch
+einops
+torchvision
+opencv-python
+kornia
+albumentations
+loguru
+tqdm
+matplotlib
+h5py
+timm
+poselib
+pytorch_lightning
+#xformers # Optional, used for memefficient attention

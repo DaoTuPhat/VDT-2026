@@ -89,7 +89,7 @@ class Environment:
         bpy.context.collection.objects.link(light_obj)
         
         light_obj.location = (0, 0, 0)
-        light_obj.rotation_euler = (math.radians(180), math.radians(30), math.radians(0))
+        light_obj.rotation_euler = (math.radians(15), math.radians(30), math.radians(0))
         light_data.energy = self.sun_energy
 
         bpy.context.scene.world.use_nodes = True
@@ -116,7 +116,7 @@ class Environment:
         _, _, vh = np.linalg.svd(centered, full_matrices=False)
         components = vh
         
-        padding_scale = 0.99
+        padding_scale = 0.97
         verts_pca = centered @ components.T
         min_pca = np.quantile(verts_pca, 1.0 - padding_scale, axis=0)
         max_pca = np.quantile(verts_pca, padding_scale, axis=0)
@@ -131,24 +131,6 @@ class Environment:
         corners_world = (corners_pca @ components) + mean
         
         return corners_world.tolist()
-    
-
-    def visualize_bounds(self, corners):
-        """
-        Tạo 4 quả cầu tại 4 góc tính được để kiểm tra tính chính xác.
-        """
-        for i, pos in enumerate(corners):
-            bpy.ops.mesh.primitive_uv_sphere_add(
-                radius=5.0, # Điều chỉnh kích thước tùy theo quy mô bản đồ
-                location=pos
-            )
-            sphere = bpy.context.object
-            sphere.name = f"Bound_Corner_{i}"
-            
-            # Gán màu đỏ cho dễ nhìn
-            mat = bpy.data.materials.new(name="Corner_Mat")
-            mat.diffuse_color = (1, 0, 0, 1) # Red
-            sphere.data.materials.append(mat)
 
 
 class CameraSensor:    
@@ -375,7 +357,7 @@ class DataCollector:
 
             if mode == "drone":
                 item_id = f"drone_{idx:04d}"
-                rgb_name = f"{item_id}.jpg"
+                rgb_name = f"{item_id}.png"
                 depth_name = f"{item_id}.exr"
 
                 rgb_path = os.path.join(self.drone_images_dir, rgb_name)
@@ -386,6 +368,10 @@ class DataCollector:
                 metadata_json["drone"][item_id] = {
                     "rgb_path": rgb_path,
                     "depth_path": depth_path,
+                    "resolution": {
+                        "width": self.sensor.res_x,
+                        "height": self.sensor.res_y
+                    },
                     "gps": {
                         "lat": lat,
                         "lon": lon,
@@ -400,7 +386,7 @@ class DataCollector:
                 }
             elif mode == "anchor":
                 item_id = f"anchor_{idx:04d}"
-                rgb_name = f"{item_id}.jpg"
+                rgb_name = f"{item_id}.png"
                 depth_name = f"{item_id}.exr"
 
                 rgb_path = os.path.join(self.anchor_images_dir, rgb_name)
@@ -411,6 +397,10 @@ class DataCollector:
                 metadata_json["anchor"][item_id] = {
                     "rgb_path": rgb_path,
                     "depth_path": depth_path,
+                    "resolution": {
+                        "width": self.sensor.res_x,
+                        "height": self.sensor.res_y
+                    },
                     "gps": {
                         "lat": lat,
                         "lon": lon,
@@ -487,45 +477,44 @@ def load_config(config_path):
 
 
 def generate_flight_plan(
+    mode,
     corners, 
-    num_points=3_000,
-    altitude_range=(-50.0, -150.0), 
-    pitch_range=(140.0, 180.0), 
-    roll_range=(-5.0, 5.0), 
+    num_points=2_000,
+    altitude_range=(50.0, 150.0), 
+    pitch_range=(0.0, 40.0), 
     yaw_range=(0.0, 360.0),
 ):
     corners = np.array(corners)
     v1 = corners[1] - corners[0]
     v2 = corners[3] - corners[0]
-    
-    # 1. Tính toán tất cả các điểm cùng lúc bằng vector (Vectorization)
+
     grid_side = math.ceil(math.sqrt(num_points))
     
-    # Tạo mảng index ngẫu nhiên cho toàn bộ grid
     total_cells = grid_side * grid_side
     indices = np.random.choice(total_cells, num_points, replace=False)
     i_indices = indices // grid_side
     j_indices = indices % grid_side
-    
-    # Tính t_i, t_j (thêm jitter ngẫu nhiên)
+
     t_i = (i_indices + np.random.rand(num_points)) / grid_side
     t_j = (j_indices + np.random.rand(num_points)) / grid_side
-    
-    # Tính tọa độ X, Y (Bilinear Interpolation dạng vector)
     pos = corners[0] + np.outer(t_i, v1) + np.outer(t_j, v2)
     
-    # Tính các thông số pose
     alt = np.random.uniform(altitude_range[0], altitude_range[1], num_points)
-    pt  = np.random.uniform(pitch_range[0], pitch_range[1], num_points)
-    rl  = np.random.uniform(roll_range[0], roll_range[1], num_points)
-    yw  = np.random.uniform(yaw_range[0], yaw_range[1], num_points)
+    if mode == "drone":
+        pt  = np.random.uniform(pitch_range[0], pitch_range[1], num_points)
+        rl  = np.zeros(num_points)
+        yw  = np.random.uniform(yaw_range[0], yaw_range[1], num_points)
+    elif mode == "anchor":
+        pt  = np.zeros(num_points)
+        rl  = np.zeros(num_points)
+        yw  = np.zeros(num_points)
+    else:
+        raise ValueError("Mode must be either 'drone' or 'anchor'.")
     
-    # Kết hợp lại thành list tuple
     waypoints = [
         (float(pos[k,0]), float(pos[k,1]), float(alt[k]), float(pt[k]), float(rl[k]), float(yw[k]))
         for k in tqdm(range(num_points), desc="Generating Waypoints")
     ]
-    
     return waypoints
 
 
@@ -598,28 +587,28 @@ if __name__ == "__main__":
     )
 
     # corners = env.get_oriented_bounds()
-    # waypoints = generate_flight_plan(corners, num_points=3_000)
-    # save_waypoints(waypoints, "config/drone_plan.json")
 
+    # drone_waypoints = generate_flight_plan(
+    #     mode="drone",
+    #     corners=corners, 
+    #     num_points=2_000,
+    #     altitude_range=(60.0, 120.0),
+    #     pitch_range=(0.0, 40.0),
+    #     yaw_range=(0.0, 360.0)
+    # )
+    # save_waypoints(drone_waypoints, "config/drone_plan.json")
+
+    # anchor_waypoints = generate_flight_plan(
+    #     mode="anchor",
+    #     corners=corners,
+    #     num_points=500,
+    #     altitude_range=(120.0, 180.0)
+    # )
+    # save_waypoints(anchor_waypoints, "config/anchor_plan.json")
+
+    
     # drone_waypoints = load_waypoints("config/drone_plan.json")
+    # anchor_waypoints = load_waypoints("config/anchor_plan.json")
+
     # collector.collect_dataset(drone_waypoints, mode="drone")
-
-    # # (x, y, z, pitch, roll, yaw)
-    drone_waypoints = [
-        (0.0, 0.0, -150.0, 205.0, 0.0, 0.0),       # KB1: Tâm khu vực, nhìn hướng Bắc
-        (0.0, -150.0, -150.0, 205.0, 0.0, 0.0),    # KB2: Rìa Nam, nhìn hướng Bắc
-        (0.0, 150.0, -150.0, 205.0, 0.0, 180.0),   # KB3: Rìa Bắc, nhìn hướng Nam
-        (150.0, 0.0, -150.0, 205.0, 0.0, 90.0),    # KB4: Rìa Đông, nhìn hướng Tây
-        (-150.0, 0.0, -150.0, 205.0, 0.0, -90.0)   # KB5: Rìa Tây, nhìn hướng Đông
-    ]
-
-    anchor_waypoints = [
-        (0.0, 0.0, -400.0, 180.0, 0.0, 0.0),        # Cặp với KB1
-        (0.0, -150.0, -400.0, 180.0, 0.0, 0.0),     # Cặp với KB2
-        (0.0, 150.0, -400.0, 180.0, 0.0, 0.0),      # Cặp với KB3
-        (150.0, 0.0, -400.0, 180.0, 0.0, 0.0),      # Cặp với KB4
-        (-150.0, 0.0, -400.0, 180.0, 0.0, 0.0)      # Cặp với KB5
-    ]
-
-    collector.collect_dataset(drone_waypoints, mode="drone")
-    collector.collect_dataset(anchor_waypoints, mode="anchor")
+    # collector.collect_dataset(anchor_waypoints, mode="anchor")

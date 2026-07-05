@@ -40,8 +40,9 @@ def visualize_matches(img1_path, img2_path, output_path, matches, num_samples=50
         color = (0, 255, 0)
         cv2.circle(vis_img, pt1, 3, color, -1)
         cv2.circle(vis_img, pt2, 3, color, -1)
-        # cv2.line(vis_img, pt1, pt2, color, 1)
+        cv2.line(vis_img, pt1, pt2, color, 1)
 
     Image.fromarray(vis_img).save(output_path)
     print(f"Save image with matches to: {output_path}")
+
 

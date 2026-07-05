@@ -1,6 +1,6 @@
 import os
 import json
-from random import random
+import random
 import numpy as np
 import itertools
 
@@ -45,9 +45,24 @@ class Benchmark:
         print(f"Min   : {np.min(arr):.2f}{unit}")
         print(f"Max   : {np.max(arr):.2f}{unit}")
         print(f"Mean  : {np.mean(arr):.2f}{unit}")
-        print(f"25%   : {np.percentile(arr, 25):.2f}{unit}")
+        print(f"5%   : {np.percentile(arr, 5):.2f}{unit}")
         print(f"50%   : {np.percentile(arr, 50):.2f}{unit}")
-        print(f"75%   : {np.percentile(arr, 75):.2f}{unit}")
+        print(f"95%   : {np.percentile(arr, 95):.2f}{unit}")
+
+
+    def print_stats(self, name, arr, unit=""):
+        print(f"--- {name} ---")
+        print(f"Min   : {np.min(arr):.2f}{unit}")
+        print(f"Max   : {np.max(arr):.2f}{unit}")
+        print(f"Mean  : {np.mean(arr):.2f}{unit}")
+
+        print(f"5%   : {np.percentile(arr, 5):.2f}{unit}")
+        print(f"95%   : {np.percentile(arr, 95):.2f}{unit}")
+        lower_bound = np.percentile(arr, 5)
+        upper_bound = np.percentile(arr, 95)
+        filtered = arr[(arr >= lower_bound) & (arr <= upper_bound)]
+
+        print(f"50%   : {np.percentile(filtered, 50):.2f}{unit}")
 
 
     def analyze(self):
@@ -111,23 +126,24 @@ class Benchmark:
                     matching_pairs.append((pair_key, info))
             
             total_matched = len(matching_pairs)
+            print(f"Overlap: {o_range}, Pitch: {p_range}, Scale: {s_range} -> Pairs matched: {total_matched}")
             
-            if total_matched > self.num_pair_per_class:
-                sampled_pairs = random.sample(matching_pairs, self.num_pair_per_class)
-            else:
-                sampled_pairs = matching_pairs
+        #     if total_matched > self.num_pair_per_class:
+        #         sampled_pairs = random.sample(matching_pairs, self.num_pair_per_class)
+        #     else:
+        #         sampled_pairs = matching_pairs
 
-            for pair_key, info in sampled_pairs:
-                class_data["pairs"][pair_key] = info
+        #     for pair_key, info in sampled_pairs:
+        #         class_data["pairs"][pair_key] = info
             
-            filename = f"class_{idx}.json"
-            filepath = os.path.join(self.class_dir, filename)
+        #     filename = f"class_{idx}.json"
+        #     filepath = os.path.join(self.class_dir, filename)
 
-            with open(filepath, 'w', encoding='utf-8') as f:
-                json.dump(class_data, f, indent=4, ensure_ascii=False)
-            print(f"Class {idx}, Overlap: {o_range}, Pitch: {p_range}, Scale: {s_range} -> Pairs collected: {len(sampled_pairs)}")
+        #     with open(filepath, 'w', encoding='utf-8') as f:
+        #         json.dump(class_data, f, indent=4, ensure_ascii=False)
+        #     print(f"Class {idx}, Overlap: {o_range}, Pitch: {p_range}, Scale: {s_range} -> Pairs collected: {len(sampled_pairs)}")
 
-        print("Class splitting completed.")
+        # print("Class splitting completed.")
 
 
 def load_config(config_path):
@@ -158,7 +174,7 @@ def load_config(config_path):
 
 
 if __name__ == "__main__":
-    config_path = "config.json"
+    config_path = "config_new/config.json"
     config = load_config(config_path)
 
     benchmark = Benchmark(
