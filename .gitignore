@@ -1,12 +1,20 @@
 #Data
 /data/
-/benchmark/
-/benchmark_test/
-/src/template/
-/visualize/
-outputs/
-.vscode/
+/.vscode/
 .env
+/HoLaMatch/
+
+/benchmark/
+/benchmark_khoa/
+/config_khoa/
+
+/src/template/
+/src/model/Extre/
+/src/model/GIM/
+
+/scripts/script.sh
+/config/selected_thresholds.json
+test.ipynb
 
 
 # Byte-compiled / optimized / DLL files

@@ -1,2 +1,0 @@
-from .mixed_dense_benchmark import MixedDenseBenchmark
-from .mixed_visualize_benchmark import MixedVisualizeBenchmark

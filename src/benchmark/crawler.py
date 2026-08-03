@@ -9,35 +9,27 @@ class MapboxCrawler:
     def __init__(
         self, 
         mapbox_token, 
-        images_dir,
-        metadata_path,
-        res_x=1280,
-        res_y=1024,
-        calibration_offset=0.7
+        output_dir
     ):
         self.mapbox_token = mapbox_token
-        self.images_dir = images_dir
-        self.metadata_path = metadata_path
+        self.output_dir = output_dir
 
-        self.satellite_images_dir = os.path.join(images_dir, "satellite")
+        self.satellite_images_dir = os.path.join(output_dir, "images", "satellite")
+        self.metadata_path = os.path.join(output_dir, "metadata.json")
         os.makedirs(self.satellite_images_dir, exist_ok=True)
-        
-        self.res_x = res_x
-        self.res_y = res_y
-        self.calibration_offset = calibration_offset
 
 
     def height_to_mapbox_zoom(self, height_meters):
         if height_meters <= 0:
-            return 19.0
+            raise ValueError("Height in meters must be positive.")
         
-        zoom = 18 - math.log2(height_meters / 150.0) + self.calibration_offset
+        zoom = 18.65 - math.log2(height_meters / 150.0)
         return max(0.0, min(22.0, round(zoom, 2)))
 
 
     def download_static_image(self, lat, lon, zoom, width, height, save_path):
-        url = f"https://api.mapbox.com/styles/v1/mapbox/satellite-v9/static/{lon},{lat},{zoom},0,0/{width}x{height}?access_token={self.mapbox_token}"
-        
+        url = f"https://api.mapbox.com/styles/v1/mapbox/satellite-v9/static/{lon},{lat},{zoom},0,0/{width}x{height}.png?access_token={self.mapbox_token}"
+
         try:
             response = requests.get(url, timeout=10)
             if response.status_code == 200:
@@ -61,38 +53,42 @@ class MapboxCrawler:
         with open(self.metadata_path, 'r', encoding='utf-8') as f:
             try:
                 metadata_json = json.load(f)
+
+                if "satellite" not in metadata_json:
+                    metadata_json["satellite"] = {}
+
+                anchors = metadata_json.get("anchor", {})
+                total_images = len(anchors)
+                if total_images == 0:
+                    print("Not found any anchor data in the metadata JSON.")
+                    return
+
             except json.JSONDecodeError:
                 print(f"Warning: Failed to decode JSON from {self.metadata_path}")
 
-        if "satellite" not in metadata_json:
-            metadata_json["satellite"] = {}
-
-        anchors = metadata_json.get("anchor", {})
-        total_images = len(anchors)
-        if total_images == 0:
-            print("Not found any anchor data in the metadata JSON.")
-            return
         print(f"Total images to process: {total_images}")
-
         success_count = 0
 
         for idx, (anchor_id, anchor_data) in enumerate(anchors.items()):
             gps = anchor_data.get("gps", {})
+            resolution = anchor_data.get("resolution", {})
+            if not gps or not resolution:
+                print(f"Skipping {anchor_id} due to missing GPS or resolution data.")
+                success_count += 1
+                continue
+
             lat = gps.get("lat")
             lon = gps.get("lon")
             alt_meters = gps.get("alt_meters")
             zoom_level = self.height_to_mapbox_zoom(alt_meters)
+            width = resolution.get("width")
+            height = resolution.get("height")
 
-            if lat is None or lon is None or alt_meters is None:
-                print(f"Skipping {anchor_id} due to missing GPS data.")
-                success_count += 1
-                continue
-            
             print(f"[{idx+1}/{total_images}] Downloading image for position (Lat: {lat:.6f}, Lon: {lon:.6f}, Alt: {alt_meters:.2f}m) with zoom level {zoom_level:.2f}.")
             
             id = anchor_id.split('_')[-1]
             item_id = f"satellite_{id}"
-            rgb_name = f"{item_id}.jpg"
+            rgb_name = f"{item_id}.png"
             rgb_path = os.path.join(self.satellite_images_dir, rgb_name)
 
             if item_id in metadata_json["satellite"]:
@@ -104,20 +100,20 @@ class MapboxCrawler:
                 lat=lat, 
                 lon=lon, 
                 zoom=zoom_level, 
-                width=self.res_x, 
-                height=self.res_y, 
+                width=width,
+                height=height, 
                 save_path=rgb_path
             )
 
             if is_success:
-                print(f"Download successful: {rgb_name}")
                 success_count += 1
                 
                 metadata_json["satellite"][item_id] = {
+                    "point_index": anchor_data.get("point_index", -1),
                     "rgb_path": rgb_path,
                     "resolution": {
-                        "width": self.res_x,
-                        "height": self.res_y
+                        "width": width,
+                        "height": height
                     },
                     "gps": {
                         "lat": lat,
@@ -128,9 +124,8 @@ class MapboxCrawler:
                     "intrinsics": anchor_data.get("intrinsics", {}),
                 }
 
-        print(f"Updating JSON file...")
-        with open(self.metadata_path, 'w', encoding='utf-8') as f:
-            json.dump(metadata_json, f, indent=4)
+                with open(self.metadata_path, 'w', encoding='utf-8') as f:
+                    json.dump(metadata_json, f, indent=4)
             
         print(f"Successfully downloaded {success_count}/{total_images} images.")
 
@@ -145,26 +140,13 @@ def load_config(config_path):
     load_dotenv()
     mapbox_token = os.getenv("MAPBOX_TOKEN")
 
-    if "paths" in cfg:
-        images_dir = cfg["paths"].get("images_dir")
-        metadata_path = cfg["paths"].get("metadata_path")
-
-    if "resolution" in cfg:
-        res_cfg = cfg["resolution"]
-        res_x = res_cfg.get("x")
-        res_y = res_cfg.get("y")
-
-    if "satellite" in cfg:
-        satellite_cfg = cfg["satellite"]
-        calibration_offset = satellite_cfg.get("calibration_offset")
+    if "output" in cfg:
+        output_cfg = cfg["output"]
+        output_dir = output_cfg.get("output_dir")
 
     return {
         "mapbox_token": mapbox_token,
-        "images_dir": images_dir,
-        "metadata_path": metadata_path,
-        "res_x": res_x,
-        "res_y": res_y,
-        "calibration_offset": calibration_offset
+        "output_dir": output_dir
     }
 
 
@@ -174,10 +156,6 @@ if __name__ == "__main__":
 
     crawler = MapboxCrawler(
         mapbox_token=config["mapbox_token"],
-        images_dir=config["images_dir"],
-        metadata_path=config["metadata_path"],
-        res_x=config["res_x"],
-        res_y=config["res_y"],
-        calibration_offset=config["calibration_offset"]
+        output_dir=config["output_dir"]
     )
-    # crawler.run_crawler()
+    crawler.run_crawler()

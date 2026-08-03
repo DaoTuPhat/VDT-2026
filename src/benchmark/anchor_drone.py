@@ -12,12 +12,12 @@ from utils import visualize_matches
 
 
 class DroneAnchorMatcher:
-    def __init__(self, metadata_path, match_dir):
-        self.metadata_path = metadata_path
-        self.match_dir = match_dir
-
-        os.makedirs(match_dir, exist_ok=True)
-        self.output_path = os.path.join(match_dir, "drone_anchor.h5")
+    def __init__(self, output_dir):
+        self.output_dir = output_dir
+        self.match_dir = os.path.join(output_dir, "matches")
+        os.makedirs(self.match_dir, exist_ok=True)
+        self.metadata_path = os.path.join(output_dir, "metadata.json")
+        self.output_path = os.path.join(self.match_dir, "anchor_drone.h5")
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.blender_to_cv = np.array([
@@ -27,13 +27,8 @@ class DroneAnchorMatcher:
             [0,  0,  0, 1]
         ], dtype=np.float32)
 
-        self.drone_data = {}
-        self.anchor_data = {}
-        self.anchor_ids = []
-        self.anchor_coords = []
-        self.cached_grid = None
-        
-        self.load_data()
+        self.anchor_data, self.drone_data = self.load_data()
+        self.cached_grid = self.load_cache()
 
 
     def load_data(self):
@@ -44,51 +39,16 @@ class DroneAnchorMatcher:
         with open(self.metadata_path, 'r', encoding='utf-8') as f:
             try:
                 metadata_json = json.load(f)
+                anchor_data = metadata_json.get('anchor', {})
+                drone_data = metadata_json.get('drone', {})
+                if not anchor_data or not drone_data:
+                    print(f"Warning: Anchor or Drone data is empty in {self.metadata_path}")
+                    return
+                return anchor_data, drone_data
             except json.JSONDecodeError:
                 print(f"Warning: Failed to decode JSON from {self.metadata_path}")
                 return
 
-        self.drone_data = metadata_json.get('drone', {})
-        self.anchor_data = metadata_json.get('anchor', {})
-
-        for a_id, a_info in self.anchor_data.items():
-            x = a_info['pose_6dof']['x']
-            y = a_info['pose_6dof']['y']
-            self.anchor_coords.append([x, y])
-
-        self.anchor_ids = list(self.anchor_data.keys())
-        self.anchor_coords = np.asarray(self.anchor_coords, dtype=np.float32)
-
-        for d_info in self.drone_data.values():
-            d_info["K"] = np.asarray(d_info["intrinsics"], dtype=np.float32)
-            d_info["T_cv"] = (
-                self.blender_to_cv
-                @ np.linalg.inv(np.asarray(d_info["poses"], dtype=np.float32))
-            )
-
-        for a_info in self.anchor_data.values():
-            a_info["K"] = np.asarray(a_info["intrinsics"], dtype=np.float32)
-            a_info["T_cv"] = (
-                self.blender_to_cv
-                @ np.linalg.inv(np.asarray(a_info["poses"], dtype=np.float32))
-            )
-
-
-    def find_top_k_anchors(self, drone_info, k=5):
-        d_x = drone_info['pose_6dof']['x']
-        d_y = drone_info['pose_6dof']['y']
-
-        d_coord = np.array([[d_x, d_y]], dtype=np.float32)
-        dists = np.linalg.norm(d_coord - self.anchor_coords, axis=1)
-
-        actual_k = min(k, len(self.anchor_coords))
-        indices = np.argpartition(dists, actual_k - 1)[:actual_k]
-        indices = indices[np.argsort(dists[indices])]
-
-        nearest_anchors = [self.anchor_ids[i] for i in indices]
-        
-        return nearest_anchors
-    
 
     def load_depth(self, path):
         exr = OpenEXR.InputFile(path)
@@ -110,6 +70,55 @@ class DroneAnchorMatcher:
         depth[np.isinf(depth)] = 0
 
         return depth
+        
+
+    def load_cache(self):
+        for a_info in self.anchor_data.values():
+            a_info["depth"] = self.load_depth(a_info["depth_path"])
+            a_info["K"] = np.asarray(a_info["intrinsics"], dtype=np.float32)
+            a_info["T"] = (
+                self.blender_to_cv
+                @ np.linalg.inv(np.asarray(a_info["poses"], dtype=np.float32))
+            )
+
+        for d_info in self.drone_data.values():
+            d_info["depth"] = self.load_depth(d_info["depth_path"])
+            d_info["K"] = np.asarray(d_info["intrinsics"], dtype=np.float32)
+            d_info["T"] = (
+                self.blender_to_cv
+                @ np.linalg.inv(np.asarray(d_info["poses"], dtype=np.float32))
+            )
+
+        H = next(iter(self.anchor_data.values()))["resolution"]["height"]
+        W = next(iter(self.anchor_data.values()))["resolution"]["width"]
+        y, x = torch.meshgrid(
+            torch.linspace(-1 + 1 / H, 1 - 1 / H, H, device=self.device),
+            torch.linspace(-1 + 1 / W, 1 - 1 / W, W, device=self.device),
+            indexing='ij'
+        )
+        cached_grid = torch.stack((x, y), dim=-1).reshape(1, H * W, 2)
+
+        return cached_grid
+    
+
+    def find_by_point_index(self, anchor_info):
+        target_point_index = anchor_info.get("point_index")
+        if target_point_index is None:
+            raise ValueError("Anchor info must contain 'point_index'.")
+
+        drone_ids = []
+        drone_infos = []
+        for d_id, d_info in self.drone_data.items():
+            drone_point_index = d_info.get("point_index")
+            if drone_point_index is None:
+                continue
+
+            if drone_point_index == target_point_index:
+                drone_ids.append(d_id)
+                drone_infos.append(d_info)
+
+        return drone_ids, drone_infos
+
 
 
     @torch.no_grad()
@@ -225,100 +234,42 @@ class DroneAnchorMatcher:
             return valid_mask, w_kpts0
 
 
-    def sample_matches(self, matches, num_per_cell, img_shape=(1024, 1280), grid_size=32):
-        num_samples = num_per_cell * grid_size * grid_size
-        if len(matches) <= num_samples:
-            return matches
-
-        H, W = img_shape
-        cell_h = H / grid_size
-        cell_w = W / grid_size
-
-        grid_x = np.minimum(
-            (matches[:, 0] / cell_w).astype(np.int32),
-            grid_size - 1
-        )
-        grid_y = np.minimum(
-            (matches[:, 1] / cell_h).astype(np.int32),
-            grid_size - 1
-        )
-        grid_ids = grid_y * grid_size + grid_x
-
-        order = np.argsort(grid_ids)
-        sorted_grid_ids = grid_ids[order]
-
-        _, start_idx, counts = np.unique(
-            sorted_grid_ids,
-            return_index=True,
-            return_counts=True
-        )
-
-        sampled_indices = []
-
-        for start, count in zip(start_idx, counts):
-            idx = order[start:start + count]
-
-            if count > num_per_cell:
-                perm = np.random.permutation(count)
-                idx = idx[perm[:num_per_cell]]
-
-            sampled_indices.append(idx)
-
-        sampled_indices = np.concatenate(sampled_indices)
-
-        return matches[sampled_indices]
-
-
-    def extract_batch_matches(self, drone_info, anchor_infos):
-        B = len(anchor_infos)
-        H = drone_info['resolution']['height']
-        W = drone_info['resolution']['width']
-
-        depth_d = self.load_depth(drone_info['depth_path'])
-        depth_a = [
-            self.load_depth(a_info['depth_path']) 
-            for a_info in anchor_infos
-        ]
+    def extract_batch_matches(self, anchor_info, drone_infos):
+        B = len(drone_infos)
+        H = anchor_info['resolution']['height']
+        W = anchor_info['resolution']['width']
 
         # CPU
-        depth_d = np.repeat(depth_d[None], B, axis=0)
-        depth_a = np.stack(depth_a, axis=0)
+        depth_a = np.repeat(anchor_info['depth'][None], B, axis=0)
+        depth_d = np.stack([d_info['depth'] for d_info in drone_infos], axis=0)
 
-        K_d = np.repeat(drone_info['K'][None, :, :], B, axis=0)
-        K_a = np.stack([a_info['K'] for a_info in anchor_infos], axis=0)
+        K_a = np.repeat(anchor_info['K'][None, :, :], B, axis=0)
+        K_d = np.stack([d_info['K'] for d_info in drone_infos], axis=0)
 
-        T_d = np.repeat(drone_info['T_cv'][None, :, :], B, axis=0)
-        T_a = np.stack([a_info['T_cv'] for a_info in anchor_infos], axis=0)
+        T_a = np.repeat(anchor_info['T'][None, :, :], B, axis=0)
+        T_d = np.stack([d_info['T'] for d_info in drone_infos], axis=0)
 
         # GPU
-        depth_d = torch.from_numpy(depth_d).to(self.device)
         depth_a = torch.from_numpy(depth_a).to(self.device)
+        depth_d = torch.from_numpy(depth_d).to(self.device)
 
-        K_d = torch.from_numpy(K_d).to(self.device)
         K_a = torch.from_numpy(K_a).to(self.device)
+        K_d = torch.from_numpy(K_d).to(self.device)
 
-        T_d = torch.from_numpy(T_d).to(self.device)
         T_a = torch.from_numpy(T_a).to(self.device)
+        T_d = torch.from_numpy(T_d).to(self.device)
 
-        T_1to2 = T_a @ torch.linalg.inv(T_d)
+        T_1to2 = T_d @ torch.linalg.inv(T_a)
         T_1to2 = T_1to2[:, :3, :]
-
-        if self.cached_grid is None:
-            y, x = torch.meshgrid(
-                torch.linspace(-1 + 1 / H, 1 - 1 / H, H, device=self.device),
-                torch.linspace(-1 + 1 / W, 1 - 1 / W, W, device=self.device),
-                indexing='ij'
-            )
-            self.cached_grid = torch.stack((x, y), dim=-1).reshape(1, H * W, 2)
 
         x1_n = self.cached_grid.expand(B, -1, -1)
         mask, x2_n = self.warp_kpts(
             kpts0=x1_n,
-            depth0=depth_d,
-            depth1=depth_a,
+            depth0=depth_a,
+            depth1=depth_d,
             T_0to1=T_1to2,
-            K0=K_d,
-            K1=K_a
+            K0=K_a,
+            K1=K_d
         )
 
         x1_norm = x1_n.reshape(B, H, W, 2)
@@ -339,39 +290,29 @@ class DroneAnchorMatcher:
                 (x2[:, 1] + 1) * H / 2 - 0.5,
             )).astype(np.float32)
 
-            matches = self.sample_matches(
-                matches, 
-                num_per_cell=100, 
-                img_shape=(H, W), 
-                grid_size=32
-            )
             results.append(matches)
         return results
 
 
-    def match(self, k_nearest=5):
-        total_drones = len(self.drone_data)
-        print(f"Total drone images to process: {total_drones}")
+    def match(self, k_nearest):
+        total_anchors = len(self.anchor_data)
+        print(f"Total images to process: {total_anchors}")
         
         with h5py.File(self.output_path, 'w') as h5f:
-            for d_id, d_info in tqdm(
-                self.drone_data.items(),
-                total=total_drones,
-                desc="Drone - Anchor"
+            for a_id, a_info in tqdm(
+                self.anchor_data.items(), 
+                total=total_anchors,
+                desc="Anchor - Drone"
             ):
-                anchor_ids = self.find_top_k_anchors(d_info, k=k_nearest)
-                anchor_infos = [self.anchor_data[a_id] for a_id in anchor_ids]
+                drone_ids, drone_infos = self.find_by_point_index(a_info)
 
                 batch_matches = self.extract_batch_matches(
-                    drone_info=d_info,
-                    anchor_infos=anchor_infos
+                    anchor_info=a_info,
+                    drone_infos=drone_infos
                 )
                 
-                for a_id, matches in zip(anchor_ids, batch_matches):
-                    if len(matches) == 0:
-                        continue
-
-                    pair_name = f"{d_id}_{a_id}"
+                for d_id, matches in zip(drone_ids, batch_matches):
+                    pair_name = f"{a_id}_{d_id}"
                     h5f.create_dataset(
                         pair_name,
                         data=matches,
@@ -389,13 +330,12 @@ def load_config(config_path):
     with open(config_path, 'r', encoding='utf-8') as f:
         cfg = json.load(f)
 
-    if "paths" in cfg:
-        match_dir = cfg["paths"].get("match_dir")
-        metadata_path = cfg["paths"].get("metadata_path")
+    if "output" in cfg:
+        output_cfg = cfg["output"]
+        output_dir = output_cfg.get("output_dir")
 
     return {
-        "match_dir": match_dir,
-        "metadata_path": metadata_path
+        "output_dir": output_dir
     }
 
 
@@ -404,8 +344,7 @@ if __name__ == "__main__":
     config = load_config(config_path)
 
     matcher = DroneAnchorMatcher(
-        metadata_path=config["metadata_path"],
-        match_dir=config["match_dir"]
+        output_dir=config["output_dir"]
     )
-    matcher.match(k_nearest=5)
+    matcher.match(k_nearest=16)
 

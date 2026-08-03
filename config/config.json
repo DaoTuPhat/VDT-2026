@@ -1,39 +1,52 @@
 {
-    "georeference": {
-        "lat_center": 21.0053613,
-        "lon_center": 105.5457502
-    },
-    "paths": {
-        "benchmark_dir": "benchmark",
-        "images_dir": "benchmark/images",
-        "depth_dir": "benchmark/depth",
-        "match_dir": "benchmark/match",
-        "class_dir": "benchmark/class",
-        "metadata_path": "benchmark/metadata.json",
-        "pairs_info_path": "benchmark/pairs_info.json"
-    },
-    "resolution": {
-        "x": 1280,
-        "y": 1024
-    },
     "environment": {
-        "obj_path": "/home/tts26/phatdt/Dataset-Image-Matching/data/obj/hoa lac.obj",
-        "rotate_x_deg": 90,
-        "sun_energy": 2.0
+        "obj_path": "/home/tts26/phatdt/VDT/HoaLac/data/obj/hoa lac.obj",
+        "location": [-18.5, -22.3, 10.0],
+        "geographic": {
+            "latitude": 21.005584,
+            "longitude": 105.545947
+        },
+        "bounds": [
+            [5.0, 610.0],
+            [-580.0, 370.0],
+            [-240.0, -480.0],
+            [360.0, -220.0]
+        ]
+    },
+    "flight_plan": {
+        "drone_plan_path": "config/drone_plan.json",
+        "anchor_plan_path": "config/anchor_plan.json",
+        "drone_z_range": [
+            [60.0, 90.0], 
+            [90.0, 120.0]
+        ],
+        "drone_pitch_range": [
+            [0.0, 15.0], 
+            [15.0, 30.0]
+        ],
+        "drone_yaw_range": [
+            [-45.0, 45.0], 
+            [45.0, 135.0], 
+            [135.0, 225.0], 
+            [225.0, 315.0]
+        ],
+        "anchor_z_range": [120.0, 150.0, 180.0]
     },
     "camera": {
+        "width": 1280,
+        "height": 1024,
         "focal_length": 24.0,
         "sensor_width": 36.0,
-        "clip_start": 0.001,
+        "clip_start": 0.0001,
         "clip_end": 10000.0
     },
-    "satellite": {
-        "calibration_offset": 0.6
+    "output": {
+        "output_dir": "HoLaMatch"
     },
     "class_splitting": {
-        "overlap_thresholds": [[50, 60], [30, 50]],
-        "pitch_thresholds": [[0, 20], [20, 40]],
-        "scale_thresholds": [[2.5, 4.0], [4.0, 8.0]],
+        "overlap_thresholds": [[64, 76], [52, 65]],
+        "pitch_thresholds": [[0, 15], [15, 30]],
+        "scale_thresholds": [[2.0, 3.5], [3.5, 5.14]],
         "num_pair_per_class": 500
     }
 }

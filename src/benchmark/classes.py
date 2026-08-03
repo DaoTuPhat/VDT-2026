@@ -8,15 +8,15 @@ import itertools
 class Benchmark:
     def __init__(
         self, 
-        pairs_info_path, 
-        class_dir,
+        output_dir,
         overlap_thresholds,
         pitch_thresholds,
         scale_thresholds,
         num_pair_per_class
     ):
-        self.pairs_info_path = pairs_info_path
-        self.class_dir = class_dir
+        self.output_dir = output_dir
+        self.class_dir = os.path.join(output_dir, "classes")
+        self.pairs_info_path = os.path.join(output_dir, "pairs_info.json")
         os.makedirs(self.class_dir, exist_ok=True)
 
         self.overlap_thresholds = overlap_thresholds
@@ -38,16 +38,6 @@ class Benchmark:
                 return
 
         return pairs_info
-
-
-    def print_stats(self, name, arr, unit=""):
-        print(f"--- {name} ---")
-        print(f"Min   : {np.min(arr):.2f}{unit}")
-        print(f"Max   : {np.max(arr):.2f}{unit}")
-        print(f"Mean  : {np.mean(arr):.2f}{unit}")
-        print(f"5%   : {np.percentile(arr, 5):.2f}{unit}")
-        print(f"50%   : {np.percentile(arr, 50):.2f}{unit}")
-        print(f"95%   : {np.percentile(arr, 95):.2f}{unit}")
 
 
     def print_stats(self, name, arr, unit=""):
@@ -146,6 +136,77 @@ class Benchmark:
         # print("Class splitting completed.")
 
 
+    def select_thresholds(self):
+        pairs_info = self.load_data()
+        if pairs_info is None:
+            return
+
+        results = []
+
+        # Chuyển đổi dữ liệu sang dạng mảng NumPy trước để lọc cực nhanh, tránh lặp qua dict nhiều lần
+        pair_keys = list(pairs_info.keys())
+        metrics_list = []
+        for pk in pair_keys:
+            m = pairs_info[pk].get("metrics", {})
+            metrics_list.append([
+                m.get("overlap_ratio", 0.0),
+                m.get("pitch_diff", 0.0),
+                m.get("scale_variation", 1.0)
+            ])
+        metrics_array = np.array(metrics_list) # Shape: (N, 3) -> [overlap, pitch, scale]
+
+        # Quét tìm các giá trị overlap và scale phù hợp
+        for overlap in range(59, 70, 1):
+            for scale in np.arange(3.0, 4.0, 0.1):
+                overlap_thresholds = [[float(overlap), 76.0], [52.0, float(overlap)]]
+                pitch_thresholds = [[0.0, 15.0], [15.0, 30.0]]
+                scale_thresholds = [[2.0, float(scale)], [float(scale), 5.14]]
+
+                class_combinations = list(itertools.product(
+                    overlap_thresholds, 
+                    pitch_thresholds, 
+                    scale_thresholds
+                ))
+
+                dict_results = {}
+                valid_combination = True
+
+                # Kiểm tra số lượng mẫu cho từng class bằng vector hóa NumPy (nhanh hơn rất nhiều)
+                for o_range, p_range, s_range in class_combinations:
+                    mask = (
+                        (metrics_array[:, 0] >= o_range[0]) & (metrics_array[:, 0] <= o_range[1]) &
+                        (metrics_array[:, 1] >= p_range[0]) & (metrics_array[:, 1] <= p_range[1]) &
+                        (metrics_array[:, 2] >= s_range[0]) & (metrics_array[:, 2] <= s_range[1])
+                    )
+                    count = np.sum(mask)
+                    
+                    # Dùng tuple làm key cho dict_results
+                    dict_results[(tuple(o_range), tuple(p_range), tuple(s_range))] = int(count)
+
+                    # Nếu có bất kỳ class nào dưới 100 mẫu thì dừng sớm để tiết kiệm thời gian
+                    if count < 100:
+                        valid_combination = False
+                        break
+
+                # Nếu tất cả các class đều có >= 100 mẫu thì lưu lại
+                if valid_combination:
+                    results.append({
+                        "overlap_thresholds": overlap_thresholds,
+                        "pitch_thresholds": pitch_thresholds,
+                        "scale_thresholds": scale_thresholds,
+                        "class_counts": {str(k): v for k, v in dict_results.items()}
+                    })
+
+        if results:
+            os.makedirs("config", exist_ok=True)
+            with open("config/selected_thresholds.json", 'w', encoding='utf-8') as f:
+                json.dump(results, f, indent=4, ensure_ascii=False)
+            print(f"Đã lưu thành công {len(results)} cấu hình threshold hợp lệ.")
+        else:
+            print("Không tìm thấy cấu hình nào thỏa mãn điều kiện (tất cả các class phải >= 100 mẫu). Hãy nới lỏng điều kiện!")
+                
+
+
 def load_config(config_path):
     if not os.path.exists(config_path):
         raise FileNotFoundError(f"Not found: {config_path}")
@@ -153,9 +214,9 @@ def load_config(config_path):
     with open(config_path, 'r', encoding='utf-8') as f:
         cfg = json.load(f)
 
-    if "paths" in cfg:
-        pairs_info_path = cfg["paths"].get("pairs_info_path")
-        class_dir = cfg["paths"].get("class_dir")
+    if "output" in cfg:
+        output_cfg = cfg["output"]
+        output_dir = output_cfg.get("output_dir")
 
     if "class_splitting" in cfg:
         overlap_thresholds = cfg["class_splitting"].get("overlap_thresholds", [])
@@ -164,8 +225,7 @@ def load_config(config_path):
         num_pair_per_class = cfg["class_splitting"].get("num_pair_per_class", 100)
 
     return {
-        "pairs_info_path": pairs_info_path,
-        "class_dir": class_dir,
+        "output_dir": output_dir,
         "overlap_thresholds": overlap_thresholds,
         "pitch_thresholds": pitch_thresholds,
         "scale_thresholds": scale_thresholds,
@@ -174,16 +234,16 @@ def load_config(config_path):
 
 
 if __name__ == "__main__":
-    config_path = "config_new/config.json"
+    config_path = "config/config.json"
     config = load_config(config_path)
 
     benchmark = Benchmark(
-        pairs_info_path=config["pairs_info_path"],
-        class_dir=config["class_dir"],
+        output_dir=config["output_dir"],
         overlap_thresholds=config["overlap_thresholds"],
         pitch_thresholds=config["pitch_thresholds"],
         scale_thresholds=config["scale_thresholds"],
         num_pair_per_class=config["num_pair_per_class"]
     )
     benchmark.analyze()
-    benchmark.split_classes()
+    # benchmark.split_classes()
+    # benchmark.select_thresholds()
